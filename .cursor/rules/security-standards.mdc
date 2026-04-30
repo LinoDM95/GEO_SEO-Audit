@@ -1,0 +1,128 @@
+---
+description: Security-Standards basierend auf OWASP Top 10 für GEO/SEO Audit
+alwaysApply: true
+---
+
+# Security-Standards
+
+## SSRF-Schutz – höchste Priorität (OWASP A10)
+
+Das Backend crawlt **user-supplied URLs**. Ohne striktes URL-Filtering ist das ein offenes SSRF-Tor zu internen Netzen.
+
+- **Pflicht:** Jede URL aus User-Input geht durch `apps.crawler.services.url_utils.normalize_url` — diese validiert:
+  - Schema ist `http`/`https` (kein `file://`, `gopher://`, `ftp://` etc.)
+  - Hostname auflösbar
+  - **Resolved IP nicht** Loopback (`127.x`, `::1`), **nicht** Private (`10.x`, `172.16-31.x`, `192.168.x`), **nicht** Link-Local (`169.254.x`), **nicht** Multicast
+- Externe Requests (`httpx`) immer mit:
+  - `timeout=settings.CRAWLER_REQUEST_TIMEOUT`
+  - Response-Größe limitiert (`CRAWLER_MAX_RESPONSE_BYTES`)
+  - Eigener User-Agent (`CRAWLER_USER_AGENT`)
+  - `follow_redirects=True` mit Re-Validierung der finalen URL
+- **NIE** `httpx.get(user_input_url)` direkt — immer der Wrapper aus `crawler/services/fetcher.py`
+
+```python
+# Korrekt
+from apps.crawler.services.url_utils import normalize_url, UrlValidationError
+try:
+    safe_url = normalize_url(raw_url)
+except UrlValidationError as exc:
+    return Response({"error": str(exc)}, status=400)
+result = fetch_html(safe_url)
+
+# Falsch – direkter Aufruf
+response = httpx.get(request.data["url"])
+```
+
+## Injection Prevention (OWASP A03)
+
+- **KEIN** Raw SQL – ausschließlich Django ORM
+- User-Input IMMER über DRF Serializer validieren – nie `request.data` direkt verwenden
+- HTML-Parsing über BeautifulSoup mit `lxml` (sicher gegen XML-Injection bei robots.txt/sitemap.xml)
+- JSON-Payloads in `JSONField`: Schema validieren, keine willkürlichen Keys akzeptieren
+
+## Authentifizierung & Autorisierung (OWASP A01, A07)
+
+> **MVP-Status:** Aktuell ist das Backend ohne User-Auth (`AllowAny`). Die folgenden Regeln greifen, sobald Auth eingeführt wird.
+
+- JWT mit `djangorestframework-simplejwt` – Access 60min, Refresh 7d, Token-Rotation aktiv
+- JEDER Endpoint (außer Login/Register/Public-Free-Report) erfordert `IsAuthenticated`
+- Owner-Check in JEDEM Queryset: `filter(project__owner=request.user)` – nie `objects.all()` in authentisierten Views
+- Public Free-Report (`/api/reports/{scan_id}/free/`) bleibt absichtlich offen — durch UUID-Scan-IDs nicht erratbar
+- Token-Logik nur in `apps/web/src/lib/apiClient.ts` (Refresh-Mechanismus), niemals in Komponenten
+
+```python
+# IMMER (sobald Auth da ist) – Owner-Scoping
+queryset = Scan.objects.filter(project__owner=self.request.user)
+
+# NIEMALS – IDOR-Risiko
+queryset = Scan.objects.filter(id=self.kwargs["pk"])
+```
+
+## Sensitive Data Exposure (OWASP A02)
+
+- **`SECRET_KEY`, `LLM_API_KEY`** IMMER aus `.env` – niemals im Code, niemals committen
+- `.env` ist in `.gitignore` – beim Setup nur `.env.example` als Template
+- Keine sensiblen Daten in Logs (Keys, contact_email-Klartext, vollständige HTML-Bodies von gescannten Seiten)
+- `contact_email` in Scan-Modellen: nur in DB, nie in Public-Endpoints zurückgeben
+- LLM-Antworten: vor Persistenz auf reasonable Länge truncaten (DoS via riesige Prompts vermeiden)
+
+## CORS & CSRF (OWASP A05)
+
+- `CORS_ALLOWED_ORIGINS` explizit in `.env` (`http://localhost:5173` für Dev) – kein Wildcard `*`
+- CSRF-Middleware aktiv (Standard) – bei reiner JWT-API über `Authorization`-Header korrekt
+- Production: `CORS_ALLOW_CREDENTIALS = True` nur mit expliziter Origin-Liste
+
+## XSS-Prävention (OWASP A03)
+
+- React escaped standardmäßig – NIEMALS `dangerouslySetInnerHTML` ohne DOMPurify
+- LLM-Antworten und gescrapte Seiten-Inhalte werden als **plain text** ins Frontend gegeben (`whitespace-pre-line`), nicht als HTML
+- API-Responses: ausschließlich JSON, kein HTML
+
+## Security Misconfiguration (OWASP A05)
+
+- `DEBUG = False` in Production (`apps/api/config/settings/production.py`)
+- `ALLOWED_HOSTS` explizit auf Domain beschränken
+- `SECURE_SSL_REDIRECT`, `SECURE_HSTS_SECONDS`, `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE` in Production setzen
+- Django Security-Middleware aktiv (`SecurityMiddleware`, `XFrameOptionsMiddleware`)
+- `X-Frame-Options: DENY` (default in Django) — keine Embed-Attacken
+- Content-Security-Policy als Hardening-Schritt für Production (django-csp)
+
+## LLM-Sicherheit (Gemini)
+
+- **Prompt-Injection-Mitigation:** Gescrapte Seiten-Inhalte werden vor LLM-Übergabe getrimmt und als **klar markierter** Daten-Block übergeben (nicht als Anweisung)
+- **Output-Validierung:** LLM-Antwort als JSON parsen mit Schema-Check (`strengths` ist Array, `summary` ist String, …) — bei Schema-Mismatch → `available=False`
+- **Rate-Limiting / Cost-Cap:** Max. Token-Limit setzen; bei Fehler graceful degradieren (Rest des Reports bleibt nutzbar)
+- **`LLM_DISABLED=true`** als Notausschalter (z. B. bei Cost-Spike)
+
+## Insecure Deserialization (OWASP A08)
+
+- **Kein** `pickle.loads` auf User-Daten
+- JSON-Payloads über `json.loads` mit Try/Except — nie via `eval`
+- Celery-Serialisierung: `CELERY_TASK_SERIALIZER = "json"` (Default), nie `pickle`
+
+## Vulnerable Components (OWASP A06)
+
+- Pin-Versionen in `apps/api/requirements.txt` und `apps/web/package-lock.json`
+- Vor jedem Deploy: `pip-audit` (Backend) + `npm audit` (Frontend) – keine bekannten CVEs >= medium ohne dokumentierte Mitigation
+- Updates planmäßig (z. B. monatlich), nicht als Reaktion auf Incidents
+
+## Production-Hardening Checkliste
+
+1. `DJANGO_DEBUG=false`, eigener `DJANGO_SECRET_KEY` (>= 50 Zeichen, random)
+2. `DJANGO_ALLOWED_HOSTS` explizit (kein `*`)
+3. PostgreSQL statt SQLite (`POSTGRES_*` ENV-Vars gesetzt)
+4. Redis für Celery (`CELERY_BROKER_URL`, `CELERY_TASK_ALWAYS_EAGER=False`)
+5. HTTPS-Only (`SECURE_SSL_REDIRECT=True`, `SECURE_HSTS_SECONDS>=31536000`)
+6. CORS-Origins auf Production-Domain beschränken
+7. `LLM_API_KEY` produktionsspezifisch (separate Quota / Project)
+8. Sentry o. ä. für Error-Tracking
+9. `pip-audit` + `npm audit` als CI-Gate
+
+## Anti-Patterns
+
+- `httpx.get(user_url)` ohne `normalize_url`
+- `request.data["url"]` ohne Serializer-Validierung
+- `print(api_key)` oder Loggen von Secrets
+- `.env` committen (nur `.env.example`!)
+- `dangerouslySetInnerHTML` mit LLM-/Scrape-Output
+- `DEBUG=True` in Production

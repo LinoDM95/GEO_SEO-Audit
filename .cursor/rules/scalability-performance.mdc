@@ -1,0 +1,88 @@
+---
+description: Skalierbarkeit und Performance-Richtlinien für GEO/SEO Audit
+alwaysApply: true
+---
+
+# Skalierbarkeit & Performance
+
+## Datenbank-Skalierung
+
+- **Dev/Solo:** SQLite ist Default — kein externer Dienst nötig
+- **Production:** PostgreSQL (`POSTGRES_*` ENV-Variablen) — `dj-database-url` optional einführen, wenn Cloud-Provider verlangt
+- Migrations immer vorwärtskompatibel schreiben (kein Datenverlust bei Re-Run)
+- Bei neuen Queries: `django-debug-toolbar` (Dev) oder `EXPLAIN ANALYZE` (Prod) prüfen – keine N+1-Probleme
+- `select_related` / `prefetch_related` bei JEDEM Queryset mit FK-Zugriff in Serializer
+
+```python
+# Skalierbar
+Scan.objects.filter(project__owner=user).select_related("project", "analysis").prefetch_related("findings", "pages")
+
+# N+1 Problem
+for scan in Scan.objects.filter(project__owner=user):
+    project = scan.project              # +1 Query pro Scan
+    for f in scan.findings.all():       # +1 Query pro Scan
+        ...
+```
+
+## Backend-Performance
+
+- **Caching:** READ-heavy Endpoints (z. B. zukünftige öffentliche Score-Listen) über Django Cache Framework mit Redis (Production) bzw. LocMem (Dev)
+- **Pagination:** Listen-Endpoints IMMER paginate (DRF `PageNumberPagination` oder `LimitOffsetPagination`) — Default 20–50 pro Seite
+- **Async Tasks:** Lange Operationen über Celery
+  - **Local-Default:** `CELERY_TASK_ALWAYS_EAGER=True` → synchron, kein Redis nötig (akzeptabel, weil ScanOrchestrator pro Scan in O(Sekunden) läuft)
+  - **Production:** Redis-Broker + dedizierter Worker, sodass HTTP-Request sofort `201 Created` zurückgibt
+- **File Storage:** Aktuell keine User-Uploads. Bei späterem Bedarf (PDF-Reports) S3/Cloud-Storage statt lokales Dateisystem (`django-storages`)
+- **HTTP-Connection-Pooling:** `httpx.Client` als Modul-Singleton in `crawler/services/fetcher.py` (statt pro-Request neuen Client) — bereits etabliert pflegen
+
+## Crawler-Performance
+
+- **Page-Limit:** `CRAWLER_FREE_MAX_PAGES` (Default 10) und `CRAWLER_PAID_MAX_PAGES` (Default 100) als harte Obergrenze
+- **Response-Größe:** `CRAWLER_MAX_RESPONSE_BYTES` (Default 2MB) — Streams abbrechen, sobald Limit erreicht
+- **Timeout pro Request:** `CRAWLER_REQUEST_TIMEOUT` (Default 15s)
+- **BFS-Crawl:** Aktuell single-threaded, deterministische Reihenfolge. Bei Skalierung: parallel via `httpx.AsyncClient` + `asyncio.gather` in einer asynchronen Variante des Orchestrators
+- **Robots.txt-Cache:** Pro Domain cachen (im Memory innerhalb eines Scans) — nicht pro Page neu fetchen
+
+## Frontend-Performance
+
+- **Lazy Loading:** Große Pages mit `React.lazy()` + `Suspense` laden, sobald Bundle-Splitting messbar nötig wird (z. B. zukünftiger Editor / PDF-Viewer)
+- **Code Splitting:** Vite macht automatisches Chunk-Splitting – keine manuellen Tricks nötig
+- **Polling-Intervalle:** ScanProgressPage pollt mit React Query `refetchInterval` (z. B. 2000ms) — bei `status: completed` automatisch stoppen via `enabled: data?.status !== "completed"`
+- **Memoization:** `useMemo` / `useCallback` nur bei bewiesenen Re-Render-Problemen – nicht prophylaktisch
+- **Bundle-Größe:** Keine schweren Libs ohne Begründung (z. B. kein `lodash`-Vollimport — nur einzelne Funktionen)
+
+## API & Netzwerk
+
+- **Batch-Requests:** Wo möglich Bulk-Endpoints nutzen — z. B. statt `findings` einzeln paginieren, in einem Free-Report-Call zusammen ausliefern
+- **Optimistic UI:** Für schnelle UX bei Aktionen (z. B. zukünftiges „Scan abbrechen") – Rollback bei API-Fehler
+- **Debouncing:** Für Echtzeit-Eingaben (z. B. URL-Vorschlag/Autovalidierung) Debounce von 300–500ms
+- **Retry-Logik:** React Query `retry: 1` global; bei Polling auf Scan-Status keine Retry, sondern Fehler-Anzeige
+
+## Skalierungs-Checkliste (Production)
+
+1. `DJANGO_DEBUG=False`, eigener `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS` explizit
+2. PostgreSQL statt SQLite (`POSTGRES_*` ENV-Variablen)
+3. Redis für Celery Broker UND Django Cache
+4. Celery-Worker als eigener Prozess (`celery -A config worker -l info --concurrency=4`)
+5. Gunicorn/Uvicorn statt `runserver` (`gunicorn config.wsgi:application -w 4`)
+6. NGINX als Reverse-Proxy (Static + SSL)
+7. CI/CD Pipeline: Lint + Type-Check + Tests + Security-Audit (`pip-audit`, `npm audit`)
+8. Monitoring: Sentry für Error-Tracking (Frontend + Backend), Health-Endpoint `/api/health/` als Liveness-Probe
+9. Log-Aggregation (z. B. Loki / Cloudwatch) — strukturierte Logs mit `scan_id`, `domain`
+
+## Architektur-Prinzipien für Wachstum
+
+- **Feature-basierte Ordnerstruktur** beibehalten
+  - Backend: jede Domäne als eigene Django-App unter `apps/api/apps/<feature>/` mit eigenem `models.py`, `views.py`, `urls.py`, `services/`
+  - Frontend: jede Domäne als eigener Ordner unter `apps/web/src/features/<feature>/` mit `api/`, `hooks/`, `types.ts`
+- **Neue Integrationen** als eigene Backend-App (analog zu `crawler/`, `analysis/`)
+- **Shared Kernel:** Domain-Typen (Frontend `features/<feature>/types.ts`, Backend `models.py`) — bei Änderungen synchron halten
+- **API-Versionierung:** Bei Breaking Changes `/api/v2/` Prefix einführen, v1 parallel halten
+- **Feature Flags:** Für schrittweises Rollout neuer Features (z. B. neue Analyzer)
+
+## Anti-Patterns
+
+- `Scan.objects.all()` ohne `select_related` → N+1 in Serializer
+- React Query `useQuery` ohne `staleTime` → unnötige Refetches
+- Einzelne Komponenten ohne Memo, die teure Berechnungen pro Render machen
+- Crawler-Tasks ohne Page-Limit / Response-Size-Limit (DoS-Risiko gegen das eigene Backend)
+- Polling ohne Stop-Condition (`enabled: !done`) → Endlos-Requests

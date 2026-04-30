@@ -1,0 +1,106 @@
+---
+description: Calm Premium – einheitliche UI-Oberflächen für GEO/SEO Audit (Tailwind, Komponenten, Do/Don't)
+globs: apps/web/**/*.{ts,tsx,css}
+alwaysApply: true
+---
+
+# Design-System: Calm Premium
+
+Gilt für die ganze Web-App (`apps/web/src/`). Ziel: ruhige Farben, **100 % lesbare** Flächen, **Hairline-Ringe** statt harter Rahmen, konsistente Primitives, weiche Animationen unter 300ms.
+
+## Theme-Tokens (`apps/web/tailwind.config.ts`)
+
+- **Brand:** `brand.500` (#2563eb), `brand.600` (#1d4ed8)
+- **Ink:** `ink.900` (Headlines), `ink.700` (Body), `ink.500` (Muted), `ink.300` (Borders/Dividers)
+- **Slate:** Tailwind-Default für Surfaces (`slate-50`, `slate-100`, `slate-200`, `slate-900/5` für Rings)
+- **Semantik:** `emerald` (positiv), `amber` (mittel), `rose` (negativ), `sky` (info)
+- **Font:** `Inter` als sans-serif (in `tailwind.config.ts` definiert)
+
+## Surfaces
+
+- **Primär:** `bg-white` für Karten, Modals, Toasts
+- **Eingebettet / sekundär:** `bg-slate-50` oder `bg-slate-50/50` für Gruppen innerhalb einer Seite (z. B. „Stat"-Boxen, Findings-Zeilen)
+- **Page-Background:** `bg-slate-50` als App-Hintergrund (nicht `bg-white`, damit Karten herausstechen)
+- **Kein** `backdrop-blur` auf Toasts oder Karten-Inhalten — Text soll gestochen scharf bleiben. Ausnahme: Vollflächige Modal-Overlays dürfen `backdrop-blur-sm`.
+
+## Abgrenzung (Rings statt Borders)
+
+- Karten und Panel-Container: **`ring-1 ring-slate-900/5`**, nicht `border border-slate-200` als Standard
+- Eingelassene Bereiche: **`ring-1 ring-inset ring-slate-900/5`** ggf. mit `bg-slate-50/50`
+- Semantische Akzent-Ringe sparsam: z. B. `ring-amber-500/20` nur für echte Warnungen, nicht für reine Info-Boxen
+- Form-Inputs: `ring-1 ring-slate-200` im Default; `focus:ring-2 focus:ring-brand-500/30` bei Fokus
+
+## Schatten (kanonisch, nicht beliebig mischen)
+
+- **Card (Standard):** `shadow-[0_2px_8px_rgb(0,0,0,0.04)]` – in `Card`-Komponente bereits gesetzt
+- **Card accent / Hero-Karten:** `shadow-[0_8px_24px_rgba(0,0,0,0.06)]`
+- **Modals / große Dialoge:** `shadow-[0_24px_48px_rgba(0,0,0,0.15)]`
+- **Schwebende kleine Flächen:** `shadow-[0_12px_40px_rgba(0,0,0,0.12)]` – sparsam, ein Muster pro Kontext
+
+## Typografie
+
+- **Headlines:** `font-bold` oder `font-semibold` + `tracking-tight` (z. B. Landing-H1: `text-4xl md:text-5xl font-semibold tracking-tight`)
+- **Body / UI-Labels:** `font-medium` wo Lesbarkeit zählt
+- **Meta-Labels (Tags, Phasen):** `text-[10px] font-bold uppercase tracking-widest` oder `text-xs uppercase tracking-wide text-ink-500`
+- **Tabular-Nums:** `tabular-nums` bei Counters/Scores für stabile Breite
+- Niemals freie Pixel-Größen – nur Tailwind-Skalen (`text-xs … text-5xl`)
+
+## Komponenten-Pflicht
+
+- **Karten/Flächen:** Immer über **`Card`** (`apps/web/src/components/ui/Card.tsx`) — niemals freier `<div className="rounded-2xl bg-white ...">`
+- **Buttons:** Nur **`Button`** (`apps/web/src/components/ui/Button.tsx`) — Variants `primary`, `secondary`, `outline`, `danger`
+- **Formfelder:** **`Input`** (`apps/web/src/components/ui/Input.tsx`) — gleicher Fokus-Ring, gleiches Padding, optionale Label/Hint-Props
+- **Score-Visualisierung:** **`ScoreCircle`** (`apps/web/src/components/feedback/ScoreCircle.tsx`) — eine Komponente für alle Score-Anzeigen
+
+## Animationen
+
+Animationen sind ein Werkzeug, kein Selbstzweck. Sie müssen:
+- **Weich** und **dezent** sein
+- Eine **klare UX-Absicht** haben (Lade-Feedback, Ein-/Ausblenden, Hover)
+- **Unter 300ms** dauern, ideal 150–250ms
+
+| Zweck | Klasse / Pattern |
+|-------|------------------|
+| Komponente wird sichtbar | `animate-in fade-in slide-in-from-bottom-2 duration-200` |
+| Button Hover | `transition-colors duration-150` + leichtes `hover:bg-brand-600` |
+| Progress-Bar | `transition-all duration-300` auf `width` |
+| Spinner | Tailwind `animate-spin` (kontinuierlich, nicht springend) |
+
+## Callouts & Infoboxen
+
+- **Neutrale Hinweise:** `rounded-xl bg-slate-50 px-4 py-3 ring-1 ring-inset ring-slate-900/5 text-slate-600`
+- **Warnungen:** `rounded-xl bg-amber-50 px-4 py-3 ring-1 ring-amber-500/20 text-amber-900`
+- **Erfolgsmeldungen:** `rounded-xl bg-emerald-50 px-4 py-3 ring-1 ring-emerald-500/20 text-emerald-900`
+- **Fehler:** `rounded-xl bg-rose-50 px-4 py-3 ring-1 ring-rose-500/20 text-rose-900`
+
+## Severity-Farben (im Audit-Kontext)
+
+| Severity | Hintergrund | Text | Verwendung |
+|----------|-------------|------|------------|
+| `critical` | `bg-rose-100` | `text-rose-700` | Site-blocking (z. B. komplett uncrawlbar) |
+| `high` | `bg-orange-100` | `text-orange-700` | SEO-/GEO-blocking |
+| `medium` | `bg-amber-100` | `text-amber-700` | Schwächt Wahrnehmung |
+| `low` | `bg-sky-100` | `text-sky-700` | Optimierungspotenzial |
+| `info` | `bg-slate-100` | `text-slate-700` | Hinweise ohne Handlungsbedarf |
+
+Mapping zentral in `apps/web/src/features/report/severity.ts`.
+
+## Review-Checkliste (kurz)
+
+1. Karte/Panel: **Ring** statt **border-slate-200**?
+2. Statt freiem `div`: **`Card`** wo es eine Kachel ist?
+3. Formularfeld: **`Input`** statt Roh-`<input>` mit eigenen Klassen?
+4. Fokus: **brand ring-2 /30** wie `Input`?
+5. Kein **Blur** auf Toast/Panel-Inhalt?
+6. Schatten: eines der **kanonischen** Muster?
+7. Severity-/Phase-Labels aus zentraler Map?
+8. Animationen unter 300ms und mit klarer UX-Absicht?
+
+## Anti-Patterns
+
+- Eigene `h1`/`h2` + Beschreibung mit frei gewählten Klassen statt Tokens
+- `border border-slate-200` als Default für Karten (sollte `ring-1 ring-slate-900/5` sein)
+- Inline-`<input className="rounded-lg border ...">` statt `Input`-Primitive
+- Severity-Mapping in jeder Page neu definieren
+- Animationen >300ms, springende Spinner, prominente Auf-/Zoomeffekte ohne UX-Grund
+- Frei gewählte Hex-Farben außerhalb des Tailwind-Themes

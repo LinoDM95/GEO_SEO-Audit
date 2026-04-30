@@ -1,0 +1,128 @@
+---
+description: Projekt-Architektur, Konventionen und Workflow für GEO/SEO Audit
+alwaysApply: true
+---
+
+# Projekt-Konventionen – GEO/SEO Audit
+
+## Architektur
+
+Monorepo mit getrenntem Frontend und Backend:
+
+```
+apps/
+  api/                       → Django 5 + DRF + Celery (API-only, kein Template-Rendering außer Admin)
+    config/                  → Projekt-Settings, URLs, Celery, ASGI/WSGI
+      settings/              → base.py, local.py, production.py
+    apps/
+      core/                  → Cross-cutting (TimeStampedModel, HTTP-Helpers)
+      projects/              → Project (eine Domain pro Datensatz)
+      scans/                 → Scan, CrawledPage, TechnicalFinding, Orchestrator
+        services/            → orchestrator.py (delegiert an crawler/analysis/reports)
+      crawler/               → robots, sitemap, fetcher, parser, link_extractor, url_utils (SSRF)
+        services/            → reine Funktionen, keine DB-Schreibvorgänge
+      analysis/              → AnalysisResult, technical/seo/geo/llm-Analyzer, Scoring
+        services/            → reine Funktionen + DB-Persistenz auf AnalysisResult
+      reports/               → Report (free/full Visibility), Builder, Free-View Serializer
+        services/            → report_builder.py
+  web/                       → Vite 5 + React 18 + TypeScript + Tailwind 3 SPA
+    src/
+      app/                   → Providers (React Query) + Router (BrowserRouter, Routes)
+      components/
+        ui/                  → Primitives (Button, Card, Input)
+        feedback/            → Visualisierungen (ScoreCircle, Spinner, Toast)
+      features/
+        scan/                → API-Calls + Hooks + Typen für /api/scans/*
+        report/              → API-Calls + Hooks + Typen für /api/reports/*
+      lib/                   → Thematische Utilities (apiClient, env, cn)
+      pages/                 → Routen-Komponenten (LandingPage, ScanProgressPage, FreeReportPage)
+      styles/                → index.css (Tailwind + globale Utilities)
+```
+
+**Visuelle Standards (Calm Premium):** Oberflächen, Ringe, Schatten, Typo und UI-Primitives — siehe `.cursor/rules/design-system.mdc`.
+
+## Datenmodell-Hierarchie
+
+```
+Project (eine Domain) → Scan (ein Audit-Lauf)
+                        ├─ CrawledPage (n)        → TechnicalFinding (n)
+                        ├─ TechnicalFinding (n)
+                        ├─ AnalysisResult (1:1)   → Scores + raw_analysis (LLM)
+                        └─ Report (1:1)           → Free / Full Visibility
+```
+
+## Wiederverwendbarkeit – DRY als oberstes Prinzip
+
+**NIEMALS** gleiche oder ähnliche Logik an zwei Stellen implementieren. Immer auslagern, zentralisieren, erweitern.
+
+### Pflicht-Prüfung vor jeder Implementierung
+
+1. **Existiert bereits eine Funktion/Klasse/Hook/Utility, die das Gleiche oder Ähnliches tut?** → Durchsuche `apps/web/src/lib/`, `apps/web/src/components/ui/`, `apps/web/src/features/*/api/`, `apps/api/apps/*/services/`, `apps/api/apps/core/`
+2. **Wenn ja:** Bestehenden Baustein erweitern (Parameter/Variante hinzufügen), NICHT kopieren und abwandeln
+3. **Wenn nein:** Neuen Baustein an der richtigen Stelle anlegen (siehe Auslagerungs-Regeln unten)
+4. **Nach der Implementierung:** Prüfe, ob durch den neuen Code bestehende Duplikate ersetzt werden können
+
+### Auslagerungs-Regeln
+
+| Was | Wohin | Beispiel |
+|-----|-------|----------|
+| Gemeinsame UI-Bausteine | `apps/web/src/components/ui/` | `Button`, `Card`, `Input` |
+| Visualisierungen | `apps/web/src/components/feedback/` | `ScoreCircle` |
+| Feature-spezifische Logik | `apps/web/src/features/<feature>/` | `features/scan/hooks/useStartScan.ts` |
+| Geteilte Logik zwischen Komponenten | Custom Hook in `features/<feature>/hooks/` oder global in `src/hooks/` | `useScanStatus` |
+| Reine Hilfsfunktionen (kein React) | `apps/web/src/lib/` | `apiClient.ts`, `env.ts`, `cn.ts` |
+| API-Aufrufe | `apps/web/src/features/<feature>/api/` über zentralen `apiFetch` | Niemals `fetch` direkt in Komponenten |
+| Zentrale Typen | `apps/web/src/features/<feature>/types.ts` | Domain-Typen pro Feature |
+| Backend-Geschäftslogik | Service-Funktionen oder Model-Methoden | `ScanOrchestrator`, `build_free_report()` |
+| Backend externe API-Logik | `apps/api/apps/<app>/services/` Modul | `crawler/services/fetcher.py`, `analysis/services/llm_analyzer.py` |
+
+### Warnsignale für Duplikation
+
+- Zwei Dateien mit ähnlichem `fetch`/`apiFetch`-Aufruf → in `apps/web/src/lib/apiClient.ts` zentralisieren
+- Gleiches Severity-/Phase-Mapping in mehreren Pages → in `features/<feature>/` extrahieren
+- Copy-Paste von Validierungslogik zwischen Serializers → in Hilfsfunktion extrahieren
+- Ähnliche UI-Patterns (Card mit Icon + Text + Action) → generische Komponente in `ui/`
+- Gleiche Berechnung in View und Service → in Service-Funktion oder Model-Methode verschieben
+
+### Bestehende Wiederverwendungs-Muster (beibehalten!)
+
+- `apiFetch` (`apps/web/src/lib/apiClient.ts`) → ein Client für ALLE API-Aufrufe (mit `ApiError`)
+- `cn()` (`apps/web/src/lib/cn.ts`) → eine Utility für Tailwind-Klassen-Merging überall
+- `ScanOrchestrator` (`apps/api/apps/scans/services/orchestrator.py`) → eine Klasse für den ganzen Scan-Lifecycle, delegiert an Services
+- `crawler/services/url_utils.py` → SSRF-Validierung an EINER Stelle, von Views UND Orchestrator genutzt
+
+## Benennungs-Konventionen
+
+- **Dateien:** PascalCase für React-Komponenten (`ScoreCircle.tsx`), camelCase für Utilities/Hooks (`useScanStatus.ts`, `apiClient.ts`), snake_case für Python (`url_utils.py`)
+- **Komponenten:** Semantisch und generisch (`Card`, `Input`, nicht `ScanInputCard`)
+- **Event-Handler:** `handle`-Prefix (`handleClick`, `handleSubmit`)
+- **TypeScript:** `const` statt `function` für Komponenten, Typen immer definieren, kein `any`
+- **Python:** PEP 8, Type-Hints bei neuen Funktionen, Docstrings bei Models/Views/Services
+
+## Workflow-Regeln
+
+1. **Vor jeder neuen Komponente:** Prüfe, ob in `apps/web/src/components/ui/` bereits etwas Ähnliches existiert → erweitern statt neu erstellen
+2. **Vor jedem neuen Endpoint:** Prüfe bestehende URL-Patterns in `apps/api/config/urls.py` und den App-`urls.py`
+3. **Typen:** Änderungen an Domain-Typen IMMER zwischen Frontend (`features/<feature>/types.ts`) und Backend (`apps/<app>/models.py` + `serializers.py`) synchron halten
+4. **Migrationen:** Nach jeder Model-Änderung `python manage.py makemigrations` + `migrate` ausführen
+5. **Environment:** Secrets NIE in Code – immer über `.env` und `env(...)` (django-environ)
+6. **Keine leeren catch-Blöcke:** Fehler immer loggen oder dem User anzeigen
+7. **Tests mitliefern:** Siehe Abschnitt „Tests" — nicht erst später nachziehen
+
+## Tests (Pflicht bei neuen Features)
+
+Neue oder geänderte **Funktionalität** wird **im selben Arbeitsgang** wie die Produktiv-Code-Änderung getestet — nicht in einem separaten, optionalen Schritt.
+
+- **Backend:** `pytest` + `pytest-django`. Tests pro App unter `apps/api/apps/<app>/tests/` (Paket mit `__init__.py`). Externe APIs (httpx, Gemini) und Crawler-Targets per `unittest.mock.patch` mocken — keine echten Netzwerkaufrufe in Unit-Tests. Owner-/Scope-Tests, sobald Auth eingeführt wird.
+- **Frontend:** Vitest für neue Logik in `src/lib/`, `features/*/api/`, Hooks und reine Utilities. Bei UI-Komponenten mindestens dort, wo verifizierbare Logik / Kontrakte existieren (Props, Normalisierung). `npm run test` muss grün sein.
+- **Umfang:** Pro Feature mindestens die **Happy Paths** der geänderten API/Oberfläche plus **einen** relevanten Fehlerfall (400/404, ungültige URL, LLM-Fehler) oder Grenzfall.
+- **Anti-Pattern:** Feature mergen oder als „fertig" markieren, ohne passende Tests zu ergänzen oder bestehende Tests anzupassen.
+
+Details: `.cursor/rules/backend-patterns.mdc` (Abschnitt Tests), `.cursor/rules/frontend-patterns.mdc` (Abschnitt Tests).
+
+## Abhängigkeiten
+
+- Frontend: `package.json` mit `npm` – neue Deps nur mit `npm install <pkg>`
+- Backend: `requirements.txt` mit Pin-Versionen – neue Deps mit aktueller Version eintragen
+- Keine manuellen Versionsnummern erfinden, immer aktuelle Version prüfen
+- Versionsänderungen begründen (CVE, Feature, Breaking-Change-Migration)

@@ -1,0 +1,133 @@
+---
+description: Frontend React/TypeScript/Tailwind Patterns für GEO/SEO Audit
+globs: apps/web/**/*.{ts,tsx,css}
+alwaysApply: true
+---
+
+# Frontend-Patterns
+
+**UI-Design (Calm Premium):** Siehe `.cursor/rules/design-system.mdc` — einheitliche Surfaces, `Card`/`Button`/`Input`, Rings statt harter Borders.
+
+## Wiederverwendung & Auslagerung (Frontend)
+
+### Komponenten: Erweitern statt Duplizieren
+
+- **VOR** dem Erstellen einer neuen Komponente: `apps/web/src/components/ui/` und `apps/web/src/components/feedback/` durchsuchen
+- Bestehende Komponente per `variant`-Prop oder `children`-Slot erweitern statt neue zu bauen
+- Generische Namen verwenden (`Input` statt `UrlInput`, `Card` statt `ReportCard`), damit sie wiederverwendbar bleiben
+
+```tsx
+// Korrekt – Bestehenden Button erweitern
+<Button variant="danger" onClick={handleDelete}>Löschen</Button>
+
+// Falsch – Neuen DeleteButton bauen, der dasselbe tut
+const DeleteButton = ({ onClick }) => (
+  <button className="bg-red-600 text-white ..." onClick={onClick}>Löschen</button>
+);
+```
+
+### Logik: In Hooks und Lib-Module auslagern
+
+- Logik, die in >1 Komponente vorkommt → Custom Hook in `features/<feature>/hooks/` oder global `src/hooks/`
+- Reine Funktionen ohne React-Abhängigkeit → `src/lib/` (thematisch gruppiert)
+- Mappings/Konstanten (Severity-Labels, Phase-Labels) → in `features/<feature>/` als eigene Datei
+- NIEMALS dieselbe Berechnung/Transformation in zwei Komponenten inline schreiben
+
+```tsx
+// Korrekt – Shared Hook
+const { data, error, isLoading } = useFreeReport(scanId);
+
+// Korrekt – Mapping zentral
+import { SEVERITY_LABEL, SEVERITY_STYLE } from "@/features/report/severity";
+
+// Falsch – Mapping in jeder Komponente neu definieren
+const labels = { critical: "Kritisch", high: "Hoch", ... };
+```
+
+### API-Aufrufe: Zentralisiert über `apiFetch`
+
+- Jede Domäne hat EIN API-Modul unter `features/<feature>/api/` (`features/scan/api/scans.ts`, `features/report/api/reports.ts`)
+- Daten-Normalisierung (API-Format ↔ Frontend-Typen) NUR im API-Modul, nie in Komponenten
+- Neuer Endpoint → im bestehenden API-Modul ergänzen, kein neues Modul ohne neuen Domänenbereich
+- Niemals `fetch` direkt — immer `apiFetch` aus `src/lib/apiClient.ts` (wirft `ApiError` mit Status + Payload)
+
+## Komponenten-Architektur
+
+- Funktionale Komponenten als `const` mit explizitem Props-Type (`type Props = { ... }`)
+- Early Returns für Ladezustände, Fehlerfälle und „not ready"-Gates
+- Komplexe Logik in Custom Hooks extrahieren
+- UI-Primitives in `components/ui/` – variantenbasiert (z. B. `<Button variant="outline" />`)
+
+```tsx
+// Korrekt
+type Props = { scanId: string; onReady: () => void };
+const ScanProgress = ({ scanId, onReady }: Props) => {
+  const { data } = useScanStatus(scanId);
+  if (!data) return null;
+  return <div>...</div>;
+};
+
+// Falsch – function-Deklaration und any-Props
+function ScanProgress(props: any) { ... }
+```
+
+## State Management
+
+- **Server-State:** Ausschließlich über **TanStack Query** (`useQuery`/`useMutation`) — niemals manuell `useState` + `useEffect` für API-Daten
+- **Lokaler UI-State:** `useState` für Form-Inputs, Toggles, Animationen
+- Query-Keys konsistent strukturieren: `["scan", scanId]`, `["report", scanId]`
+- `staleTime` und `refetchOnWindowFocus` global in `Providers` definiert; pro Hook nur dort überschreiben, wo es semantisch nötig ist (z. B. Polling auf Scan-Status mit `refetchInterval`)
+
+## API-Client (`src/lib/apiClient.ts`)
+
+- Alle API-Aufrufe über `apiFetch<T>(path, options)`
+- Fehler werden als `ApiError` geworfen mit `status` und `payload` – in Komponenten mit try/catch oder über React Query's `error`-Property
+- Bei späterer Auth-Einführung: JWT-Refresh wird in `apiFetch` integriert, NICHT in Komponenten
+- 202 Accepted (z. B. `/reports/{id}/free/` während Scan läuft) wird nicht als Fehler behandelt
+
+## Routing (`src/app/router.tsx`)
+
+- `BrowserRouter` + `Routes` zentral
+- Pages liegen in `src/pages/` und werden importiert
+- Catch-all-Route (`*`) führt auf `/` zurück
+- Nicht-existente Routen ergänzen → erst Page in `src/pages/` anlegen, dann hier registrieren
+
+## Tailwind CSS
+
+- Tailwind 3 über `@tailwind base|components|utilities` in `apps/web/src/styles/index.css`
+- Theme-Tokens in `tailwind.config.ts` (Brand-Farben, Ink-Skalen, Fonts)
+- Gemeinsame Utilities in `@layer utilities` definieren (z. B. `.surface-card`, `.heading-tight`)
+- Keine inline-`style`-Attribute außer für **dynamische** Werte, die Tailwind nicht kann (z. B. `style={{ width: \`${progress}%\` }}` für Progressbars)
+- `cn()` aus `src/lib/cn.ts` für bedingte Klassen-Zusammenführung — niemals Template-Strings mit `${condition ? ...}` für Klassen
+
+## TypeScript
+
+- Domain-Typen pro Feature in `features/<feature>/types.ts` – bei Backend-Änderungen synchron halten
+- `type` für Props und einfache Objekte; `interface` für erweiterbare Contracts
+- Kein `any` – bei unbekannten API-Responses `unknown` + Type-Guard
+- Strict-Mode aktiv (`tsconfig.json`) – keine Workarounds mit `@ts-ignore`
+- Type-Guards für API-Responses: `isReportReady(data): data is FreeReport` statt `as`-Casts
+
+## Accessibility
+
+- Alle interaktiven Elemente: `tabIndex` (oder native `<button>`/`<a>`), `aria-label` bei Icon-Buttons, Keyboard-Handler
+- `focus-visible`-Outline auf Buttons/Links (in `Button.tsx` implementiert)
+- Bilder mit `alt`-Text, dekorative Bilder mit `alt=""`
+- Status-Updates (z. B. „Scan fehlgeschlagen") mit `role="alert"` auszeichnen
+- Farbe nie als alleiniger Träger von Information (Severity nicht nur per Farbe, sondern auch per Label)
+
+## Tests
+
+- **Mit jedem neuen Feature:** Passende Vitest-Dateien im selben Arbeitsgang — siehe `.cursor/rules/project-conventions.mdc` (Abschnitt „Tests").
+- **Ort:** `*.test.ts` / `*.test.tsx` neben dem Modul (z. B. `src/features/scan/api/scans.test.ts`).
+- **Setup:** `vitest` + `@testing-library/react` + `jsdom` (bei erstem Test-Bedarf einrichten).
+- **API/Hooks:** `vi.mock` für `apiFetch`; Fokus auf **Kontrakt** (Payload, Fehlerbehandlung, Normalisierung), nicht auf Pixel-Perfect-UI.
+- **Ausführung:** `npm run test`; vor Abschluss der Aufgabe relevante Tests grün.
+
+## Anti-Patterns
+
+- Inline-`fetch` in Komponenten statt `apiFetch`
+- Severity-/Phase-/Status-Labels in jeder Komponente neu definieren
+- Tailwind-Klassen via `${cond ? "a" : "b"}` zusammenstückeln statt `cn()`
+- `any` als Workaround für unbekannte API-Responses
+- Lokaler `useState` + `useEffect` für Server-Daten statt TanStack Query

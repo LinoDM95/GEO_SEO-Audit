@@ -1,0 +1,162 @@
+---
+description: Backend Django/DRF/Celery Patterns für GEO/SEO Audit
+globs: apps/api/**/*.py
+alwaysApply: true
+---
+
+# Backend-Patterns
+
+## Django Models
+
+- **TimeStampedModel** als Basis für Modelle mit Audit-Timestamps (`apps/api/apps/core/models.py`) – nie `created_at`/`updated_at` doppelt definieren
+- UUIDs als Primary Keys für public-facing Modelle (`Scan`, `Project`) – kein durchnummerierbares `id`
+- `related_name` explizit setzen – nie Django-Default verwenden
+- Validators auf Model-Ebene (`MinValueValidator`, `MaxValueValidator`, `URLValidator`)
+- `Meta.ordering` definieren für konsistente Abfrageergebnisse
+- `Meta.indexes` für häufig gefilterte Felder (Status + created_at, Severity + scan, …)
+- Jedes Model braucht `__str__` für Admin-Lesbarkeit
+- Choices über `models.TextChoices` (siehe `ScanStatus`, `ScanPhase`, `Severity`)
+
+```python
+# Korrekt
+class Scan(TimeStampedModel):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="scans")
+    status = models.CharField(max_length=16, choices=ScanStatus.choices, default=ScanStatus.PENDING)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["status", "created_at"])]
+
+    def __str__(self) -> str:
+        return f"Scan {self.id} ({self.status})"
+
+# Falsch – kein UUID, kein related_name, kein __str__
+class Scan(models.Model):
+    project = models.ForeignKey(Project, on_delete=models.CASCADE)
+```
+
+## Wiederverwendung & Auslagerung (Backend)
+
+### Geschäftslogik: Auslagern aus Views
+
+- Views sollen **dünn** sein – nur Request/Response-Handling, Validierung und Statuscode
+- Geschäftslogik gehört in **Service-Funktionen** (`apps/<app>/services/`), **Model-Methoden** oder **Serializer-Validierung**
+- Wenn eine View >50 Zeilen hat → Logik in Hilfsfunktion / Service extrahieren
+- Wenn dieselbe Logik in View UND Celery-Task gebraucht wird → in Service auslagern
+
+```python
+# Korrekt – Logik in Service
+# scans/services/orchestrator.py
+class ScanOrchestrator:
+    def run(self) -> dict:
+        ...
+
+# scans/views.py
+class ScanCreateView(APIView):
+    def post(self, request):
+        scan = Scan.objects.create(...)
+        run_scan.delay(str(scan.id))   # ruft Service über Task
+        return Response(...)
+
+# Falsch – Crawl-Logik direkt in View
+class ScanCreateView(APIView):
+    def post(self, request):
+        # ... 200 Zeilen Crawl-Logik
+```
+
+### Service-Layer pro Domäne
+
+- Pro Sub-Domäne ein `services/`-Paket (`crawler/services/`, `analysis/services/`, `reports/services/`)
+- Reine Funktionen wo möglich (testbar, mockbar) — nur Klassen, wenn State über mehrere Methoden gebraucht wird (`ScanOrchestrator`)
+- Service-Funktionen von Views UND Tasks nutzbar – nie Crawl-/LLM-/Scoring-Logik direkt in Views
+- Externe HTTP-Clients (`httpx`) gekapselt im Service – nie direkt aus Views aufrufen
+
+### Validierungs-Hilfsfunktionen
+
+- Gemeinsame Validierungen als Standalone-Funktionen (z. B. `normalize_url`, `extract_registered_domain` in `crawler/services/url_utils.py`)
+- Wiederverwendbar zwischen Serializer, View und Service
+- NIEMALS Copy-Paste von Validierungslogik
+
+## DRF Serializers
+
+- **Read-Serializer** (verschachtelt, Ausgabe) und **Write-Serializer** (flach, Eingabe) trennen
+  - Beispiel: `ScanCreateSerializer` (Input: url, contact_email) vs. `ScanSerializer` (Output: alle Felder + Status)
+- Normalisierung DB-Schema ↔ API-Format in `to_representation` / Custom-Feldern oder über `from_scan`-Klassenmethoden (siehe `FreeReportSerializer`)
+- Validierung in Serializer, **nicht** in Views – Geschäftslogik in Models oder Service-Funktionen
+- Bei zusammengesetzten Read-Serialisierern: `from_scan(scan: Scan) -> dict` als Klassenmethode
+
+## DRF Views
+
+- **APIView** für spezielle Endpoints (z. B. `ScanCreateView`), **`Retrieve|List|Generic`-Views** für CRUD
+- Sobald Auth eingeführt wird: Queryset IMMER auf `request.user` filtern – kein Zugriff auf fremde Daten
+- Custom Actions über `@action` mit explizitem `methods` und `detail=True/False`
+- Fehler: Spezifische HTTP-Status (400 Validierung, 403 Berechtigung, 404 nicht gefunden, 503 Service nicht verfügbar)
+- 202 Accepted für „Ressource existiert, aber noch nicht ready" (z. B. Free Report, solange Scan läuft)
+
+```python
+# Korrekt – User-Scoping (sobald Auth da ist)
+def get_queryset(self):
+    return Scan.objects.filter(project__owner=self.request.user).select_related("project")
+
+# Korrekt – 202 für „in Arbeit"
+if scan.status not in (ScanStatus.COMPLETED, ScanStatus.PARTIAL):
+    return Response({"ready": False, ...}, status=status.HTTP_202_ACCEPTED)
+```
+
+## Celery Tasks
+
+- Tasks in `tasks.py` der jeweiligen App
+- Immer `name="<app>.<task>"`, `time_limit` und sinnvolle Fehlerbehandlung
+- Status-Updates in DB speichern (pending → running → completed/partial/failed)
+- Task-Ergebnisse als JSON in `result`/`error_log` Feldern – nicht nur Celery-Backend
+- Idempotent schreiben wo möglich (Re-Run sicher)
+- **Local-Default:** `CELERY_TASK_ALWAYS_EAGER=True` → Tasks laufen synchron, kein Redis nötig
+- Production: Redis-Broker + dedizierter Worker
+
+## Datenbank
+
+- `select_related` für FK-Joins, `prefetch_related` für Reverse-FK/M2M – bei JEDEM Queryset mit FK-Zugriff im Serializer
+- Keine Raw-SQL-Queries – ORM verwenden
+- Indizes auf häufig abgefragte Felder (`db_index=True` oder `Meta.indexes`)
+- Migrationen: nach JEDER Model-Änderung `makemigrations` + Review + `migrate`
+- Migrationen vorwärtskompatibel schreiben (kein Datenverlust bei Re-Run)
+
+## URL-Routing
+
+- RESTful: `/api/scans/`, `/api/scans/{id}/`, `/api/reports/{scan_id}/free/`
+- Pro App eigene `urls.py`, eingebunden in `apps/api/config/urls.py`
+- Alle API-Endpoints unter `/api/` – kein HTML-Serving durch Django (außer `/admin/`)
+- `/api/health/` als Liveness-Probe
+
+## Logging
+
+- `logging.getLogger(__name__)` pro Modul – nicht print
+- Log-Level konsistent: `INFO` für Lifecycle, `WARNING` für unerwartete-aber-handhabbare Zustände, `ERROR` für Bugs/Failures (mit `logger.exception`)
+- Bei Scans: scan_id in jeder Log-Zeile (z. B. `logger.info("Scan dispatched id=%s", scan.id)`)
+- Keine sensiblen Daten loggen (LLM_API_KEY, contact_email, vollständige HTML-Bodies)
+
+## SSRF & externe Anfragen
+
+- **Pflicht:** Jede URL, die das Backend abruft, geht durch `apps.crawler.services.url_utils.normalize_url` (validiert Schema, blockt Loopback/Private/Link-Local)
+- `httpx`-Calls mit Timeout (`CRAWLER_REQUEST_TIMEOUT`) und `max_response_bytes` (`CRAWLER_MAX_RESPONSE_BYTES`)
+- User-Agent immer setzen (`CRAWLER_USER_AGENT`)
+- Robots.txt + Per-Path-Disallow respektieren (siehe `RobotsPolicy.can_fetch`)
+
+## Tests
+
+- **Mit jedem neuen Feature:** Gleichzeitig `apps/api/apps/<app>/tests/test_*.py` anlegen oder erweitern — siehe `.cursor/rules/project-conventions.mdc` (Abschnitt „Tests").
+- **Struktur:** `tests/`-Paket pro Django-App (`__init__.py`); Test-Helfer in `apps/api/apps/core/tests/support.py` (anlegen, sobald gemeinsame Helfer entstehen)
+- **API:** `APIClient` für Endpoints; Status-Codes UND JSON-Body prüfen; Owner-Scoping testen, sobald Auth eingeführt wird (fremde `pk` → 404/403)
+- **Externe Dienste:** `unittest.mock.patch` auf `httpx`, Gemini-Client, Celery `.delay` — keine Live-Keys in Tests
+- **Crawler:** Robot-/Sitemap-/Parser-Logik mit fixen HTML-/Robots-Strings als Input testen, kein Live-Netzwerk
+- **Ausführung:** `pytest` (Konfiguration in `apps/api/pytest.ini`); vor Abschluss relevante Tests grün
+
+## Anti-Patterns
+
+- Geschäftslogik in der View statt im Service
+- `Scan.objects.all()` ohne Owner-Filter (sobald Auth existiert)
+- Direkte `httpx.get(user_input_url)` ohne `normalize_url`
+- Magic-Numbers (Progress-Schritte, Limits) hardcoded statt als Konstanten
+- `print` statt `logger`
+- Migrationen vergessen committen
